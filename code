@@ -1,0 +1,51 @@
+import os
+import time
+import pandas as pd
+from google.auth.transport.requests import Request
+from googlemaps.routing_v2.services.routes import RoutesClient
+from googlemaps.routing_v2.types import ComputeRouteMatrixRequest, RouteMatrixOrigin, RouteMatrixDestination
+from google.api_core.exceptions import ResourceExhausted, InternalServerError, ServiceUnavailable, DeadlineExceeded
+
+API_KEY = os.getenv("GOOGLE_MAPS_API_KEY") or "YOUR_API_KEY"
+client = RoutesClient(api_key=API_KEY)
+
+def chunks(lst, n):
+    for i in range(0, len(lst), n):
+        yield lst[i:i+n]
+
+def call_with_retries(origins, destinations, max_retries=5):
+    backoff = 1
+    for attempt in range(1, max_retries + 1):
+        try:
+            req = ComputeRouteMatrixRequest(
+                origins=origins, destinations=destinations,
+                travel_mode="DRIVE", routing_preference="TRAFFIC_AWARE_OPTIMAL"
+            )
+            return list(client.compute_route_matrix(request=req))
+        except (ResourceExhausted, InternalServerError, ServiceUnavailable, DeadlineExceeded) as e:
+            print(f"Error {e}, retrying in {backoff}s (attempt {attempt}/{max_retries})")
+            time.sleep(backoff)
+            backoff *= 2
+    raise RuntimeError(f"Failed after {max_retries} retries")
+
+df = pd.read_csv("pairs.csv")
+pairs = list(zip(df["origin"], df["destination"]))
+results = []
+BATCH_SIZE = 50
+
+for batch in chunks(pairs, BATCH_SIZE):
+    origins = [RouteMatrixOrigin(address=o) for o, _ in batch]
+    destinations = [RouteMatrixDestination(address=d) for _, d in batch]
+
+    rows = call_with_retries(origins, destinations)
+    for row in rows:
+        o = batch[row.origin_index][0]
+        d = batch[row.destination_index][1]
+        dist = row.distance_meters if row.HasField("distance_meters") else None
+        dur = row.duration.seconds if row.HasField("duration") else None
+        results.append({"origin": o, "destination": d, "condition": row.condition.name, "distance_m": dist, "duration_s": dur})
+
+    time.sleep(0.1)
+
+pd.DataFrame(results).to_csv("distances.csv", index=False)
+print("✅ distances.csv written with robust processing!")
